@@ -882,6 +882,11 @@ families_for_changed_path() {
     bin/fm-backend.sh|bin/fm-backend-hometag-lib.sh)
       printf '%s\n' backend-dispatch
       printf '%s\n' real-herdr-gated
+      # The adapter-readability guard in fm_backend_source is pinned by the
+      # herdr-preflight missing-adapter case in tests/fm-teardown.test.sh, which
+      # lives in pr-forge - without this the regression that proves a missing
+      # adapter stays a catchable failure is never selected by its own file.
+      printf '%s\n' pr-forge
       ;;
     bin/fm-watch*|bin/fm-wake*|bin/fm-inactive-reconcile.sh|\
     bin/fm-classify-lib.sh|bin/fm-daemon*|bin/fm-turnend-guard*|bin/fm-guard.sh)

@@ -42,11 +42,14 @@
 #   construction: this only ever looks at direct children of the DerivedData root.
 #
 # WHEN
-#   bin/fm-teardown.sh calls this only after every landed-work, scout-report,
-#   public-reply, and discard-approval refusal has already passed, and before the
-#   worktree is returned to the pool - while this task still exclusively owns that
-#   path, so no freshly leased lane can be building there. A teardown that refuses
-#   never reaches this call and therefore reclaims nothing.
+#   bin/fm-teardown.sh calls this only after EVERY refusal that can still abort
+#   that teardown has passed - the landed-work, scout-report, public-reply and
+#   discard-approval gates, the worktree safety check, the Herdr presentation
+#   preflight, and the Orca recorded-path match - and before the worktree is
+#   returned to the pool, while this task still exclusively owns that path so no
+#   freshly leased lane can be building there. A teardown that refuses never
+#   reaches this call and therefore reclaims nothing; because the reclaim is
+#   idempotent, a rerun that gets past the refusal reclaims normally.
 #
 # REPORTING
 #   Silent when nothing is reclaimed. One stdout line naming the directories and
@@ -154,8 +157,7 @@ fm_dd_worktree_has_other_task() {  # <state-dir> <task-id> <wt-raw> <wt-real>
 }
 
 # Fence rule 4: the workspace this cache was built from lives in the worktree.
-# Compared in every spelling that can be established; an unresolvable path
-# simply fails to match, which keeps the cache.
+# An unresolvable path simply fails to match, which keeps the cache.
 fm_dd_workspace_in_worktree() {  # <workspace> <wt-raw> <wt-real>
   local ws=$1 raw=$2 real=$3 ws_real
   case "$ws" in
@@ -163,18 +165,23 @@ fm_dd_workspace_in_worktree() {  # <workspace> <wt-raw> <wt-real>
     *) return 1 ;;
   esac
   ws_real=$(fm_dd_canonical_path "$ws" 2>/dev/null || true)
-  if [ -z "$ws_real" ]; then
-    # An unresolvable path with a relative component cannot be compared safely.
-    case "/$ws/" in
-      */../*|*/./*) return 1 ;;
-    esac
-  fi
-  fm_dd_path_under "$raw" "$ws" && return 0
-  [ -n "$real" ] && fm_dd_path_under "$real" "$ws" && return 0
   if [ -n "$ws_real" ]; then
+    # The workspace exists, so where it RESOLVES is the only honest spelling of
+    # it, and the raw string never gets to rescue a match the resolved path
+    # rejects. A `..` climb out of the lane and an in-worktree symlink pointing
+    # outside it both start with the worktree lexically and both belong to
+    # somebody else; only this comparison keeps them out of reach.
     [ -n "$real" ] && fm_dd_path_under "$real" "$ws_real" && return 0
     fm_dd_path_under "$raw" "$ws_real" && return 0
+    return 1
   fi
+  # Nothing resolved, so the raw string is all there is. A relative component
+  # cannot be compared safely against anything, so it fails toward keeping.
+  case "/$ws/" in
+    */../*|*/./*) return 1 ;;
+  esac
+  fm_dd_path_under "$raw" "$ws" && return 0
+  [ -n "$real" ] && fm_dd_path_under "$real" "$ws" && return 0
   return 1
 }
 

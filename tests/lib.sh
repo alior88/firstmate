@@ -34,6 +34,15 @@ FM_TEST_LIB_SOURCED=1
 # strips this to verify real refusal.
 export FM_GATE_REFUSE_BYPASS=1
 
+# Pin the Xcode DerivedData root for every suite that execs a real firstmate
+# command. bin/fm-teardown.sh's build-cache reclaim would otherwise default to
+# ~/Library/Developer/Xcode/DerivedData and enumerate plus plutil-read the
+# developer's own build caches, making unrelated suites host-dependent and slow
+# in proportion to that machine's cache. This path is never created, and a root
+# that does not exist is a silent no-op. A suite that actually exercises the
+# reclaim overrides it with its own per-case fixture root.
+export FM_DERIVED_DATA_ROOT="${TMPDIR:-/tmp}/fm-test-absent-derived-data.$$"
+
 # Resolve the repo root from this library's own location. Consumed by sourcing
 # test files, not by this library, so it reads as "unused" here.
 # shellcheck disable=SC2034

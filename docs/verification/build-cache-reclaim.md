@@ -46,6 +46,7 @@ fm_dd_reclaim_for_task probe /tmp/dd-v2/wt /tmp/dd-v2/state /tmp/dd-v2/home /tmp
 No output at all: nothing matched, nothing was reported, and the captain's 19 GB cache was never a candidate.
 
 The same run with the recorded worktree spoofed to the captain's own checkout - the corrupted-metadata case - also matches nothing, because the eligibility rule refuses a worktree that is the project clone itself.
+That rule now has a portable regression too, so this machine-specific run is no longer the only thing covering it.
 
 ## The positive control uses a real Xcode plist
 
@@ -80,9 +81,13 @@ ok - the reclaim keeps every build cache when plutil is unavailable
 ok - the reclaim keeps a build cache whose workspace metadata cannot be read
 ok - the reclaim keeps a symlinked build-cache entry, in or out of the root, and says so
 ok - the reclaim is a silent no-op on a host with no DerivedData root
+ok - a teardown refused at the herdr preflight keeps the build cache, and a rerun past it reclaims the same cache
+ok - the reclaim never matches a workspace that only lexically starts with the worktree
+ok - the reclaim refuses a recorded worktree that is the home, the project clone, or an ancestor of either
 ```
 
 Those cases pin the fence with fixtures, and they run everywhere.
+The last three were added after review, and each was mutation-checked: restoring the raw-string workspace comparison, deleting the `fm_dd_worktree_is_eligible` call, and moving the reclaim back above the Herdr preflight each turn exactly one of them red.
 This record is what covers the parts a fixture cannot: the vendor's own plist format, and the real contents of a working machine's DerivedData root.
 Refresh it after an Xcode major upgrade, since the plist key is the one vendor surface the mapping depends on.
 

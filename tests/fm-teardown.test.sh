@@ -1568,6 +1568,7 @@ SH
   esac
   rc=0
   FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/config" \
+    FM_DERIVED_DATA_ROOT="$case_dir/derived" \
     FM_FAKE_HERDR_LOG="$log" FM_FAKE_HERDR_CLOSED="$closed" \
     FM_FAKE_HERDR_SESSION_LIST_GARBAGE="$([ "$mode" = unresolvable-lock ] && printf 1 || printf 0)" \
     PATH="$case_dir/fakebin:$PATH" \
@@ -2662,6 +2663,17 @@ run_reclaim_lib() {
       "$case_dir/state" "$ROOT" "$case_dir/project"
 }
 
+# Run fm_dd_reclaim_for_task for an explicitly recorded worktree, home and
+# project clone, which is what the recorded-worktree rule decides on.
+# Args: case_dir worktree home project
+run_reclaim_lib_for_worktree() {
+  local case_dir=$1 wt=$2 home=$3 proj=$4
+  FM_DERIVED_DATA_ROOT="$case_dir/derived" \
+    bash -c '. "$1"; fm_dd_reclaim_for_task "$2" "$3" "$4" "$5" "$6"' _ \
+      "$ROOT/bin/fm-derived-data-lib.sh" task-x1 "$wt" \
+      "$case_dir/state" "$home" "$proj"
+}
+
 # A PATH holding everything the reclaim needs EXCEPT plutil, so "plutil is not
 # installed" is a real absence rather than a stubbed failure.
 make_path_without_plutil() {  # <case-dir>
@@ -2897,6 +2909,123 @@ test_reclaim_is_a_silent_no_op_without_a_derived_data_root() {
   pass "the reclaim is a silent no-op on a host with no DerivedData root"
 }
 
+test_herdr_preflight_refusal_keeps_the_build_cache() {
+  local case_dir log closed mine rc
+  case_dir=$(make_case herdr-preflight-keeps-cache)
+  write_meta "$case_dir" local-only ship
+  configure_flat_herdr_teardown_case "$case_dir"
+  log="$case_dir/herdr.log"; : > "$log"
+  closed="$case_dir/closed"
+  # The Herdr preflight refuses when the backend adapter is missing, and it
+  # refuses AFTER the pre-teardown process reap - so it is the refusal that
+  # proves where the reclaim sits relative to every remaining `exit 1`.
+  mkdir -p "$case_dir/test-root"
+  cp -R "$ROOT/bin" "$case_dir/test-root/bin"
+  rm -f "$case_dir/test-root/bin/backends/herdr.sh"
+  mine=$(make_derived_cache "$case_dir" Valletto-preflight000 \
+    "$case_dir/wt/ios/Valletto.xcworkspace")
+
+  rc=0
+  FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/config" \
+    FM_DERIVED_DATA_ROOT="$case_dir/derived" \
+    FM_FAKE_HERDR_LOG="$log" FM_FAKE_HERDR_CLOSED="$closed" \
+    PATH="$case_dir/fakebin:$PATH" \
+    "$case_dir/test-root/bin/fm-teardown.sh" task-x1 --force \
+      > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  [ "$rc" -ne 0 ] || fail "herdr-preflight-keeps-cache: teardown continued without its required preflight"
+  assert_grep "nothing was changed" "$case_dir/stderr" \
+    "herdr-preflight-keeps-cache: the retryable pre-return refusal was not explained visibly"
+  assert_present "$mine" \
+    "herdr-preflight-keeps-cache: a refused teardown reclaimed the build cache"
+  assert_no_grep "reclaimed" "$case_dir/stdout" \
+    "herdr-preflight-keeps-cache: a refused teardown reported a reclaim"
+
+  # Non-vacuous, and the retryable-rerun property in one step: restore the
+  # adapter the preflight needs and the very same fixture is reclaimed by a
+  # plain rerun, with no marker or bookkeeping carried over from the refusal.
+  cp "$ROOT/bin/backends/herdr.sh" "$case_dir/test-root/bin/backends/herdr.sh"
+  rc=0
+  FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/config" \
+    FM_DERIVED_DATA_ROOT="$case_dir/derived" \
+    FM_FAKE_HERDR_LOG="$log" FM_FAKE_HERDR_CLOSED="$closed" \
+    FM_BACKEND_HERDR_IDLE_SHELL_PROOF_POLLS=1 \
+    PATH="$case_dir/fakebin:$PATH" \
+    "$case_dir/test-root/bin/fm-teardown.sh" task-x1 --force \
+      > "$case_dir/stdout2" 2> "$case_dir/stderr2" || rc=$?
+
+  expect_code 0 "$rc" "herdr-preflight-keeps-cache: the rerun past the preflight failed: $(cat "$case_dir/stderr2")"
+  assert_absent "$mine" \
+    "herdr-preflight-keeps-cache: the cache was never reclaimable, so the refusal proved nothing"
+  pass "a teardown refused at the herdr preflight keeps the build cache, and a rerun past it reclaims the same cache"
+}
+
+test_reclaim_never_matches_a_workspace_that_resolves_outside_the_worktree() {
+  local case_dir climb linked unresolvable mine out rc
+  case_dir=$(make_case reclaim-workspace-escapes-lane)
+  # Every escape below starts with this lane's worktree lexically and really
+  # belongs to somebody else: one climbs out with `..`, one follows a symlink
+  # planted inside the worktree, and one cannot be resolved at all. Only
+  # deciding on the resolved path keeps them.
+  mkdir -p "$case_dir/captain/ios/Valletto.xcworkspace" \
+    "$case_dir/outside/ios/Valletto.xcworkspace" \
+    "$case_dir/wt/ios/Valletto.xcworkspace"
+  ln -s "$case_dir/outside" "$case_dir/wt/link"
+  climb=$(make_derived_cache "$case_dir" Valletto-climb000000 \
+    "$case_dir/wt/../captain/ios/Valletto.xcworkspace")
+  linked=$(make_derived_cache "$case_dir" Valletto-symlinked000 \
+    "$case_dir/wt/link/ios/Valletto.xcworkspace")
+  unresolvable=$(make_derived_cache "$case_dir" Valletto-gone000000000 \
+    "$case_dir/wt/../captain/removed/Valletto.xcworkspace")
+  mine=$(make_derived_cache "$case_dir" Valletto-inlane000000 \
+    "$case_dir/wt/ios/Valletto.xcworkspace")
+
+  rc=0
+  out=$(run_reclaim_lib "$case_dir" 2>&1) || rc=$?
+
+  expect_code 0 "$rc" "reclaim-workspace-escapes-lane: the reclaim must never fail its caller"
+  assert_present "$climb" \
+    "reclaim-workspace-escapes-lane: a workspace that climbs out of the lane with .. was reclaimed"
+  assert_present "$linked" \
+    "reclaim-workspace-escapes-lane: a workspace reached through an in-worktree symlink out of the lane was reclaimed"
+  assert_present "$unresolvable" \
+    "reclaim-workspace-escapes-lane: an unresolvable relative workspace path was reclaimed"
+  assert_absent "$mine" \
+    "reclaim-workspace-escapes-lane: the lane's own cache was kept, so the escapes prove nothing"
+  pass "the reclaim never matches a workspace that only lexically starts with the worktree"
+}
+
+test_reclaim_refuses_a_recorded_worktree_that_is_not_a_task_worktree() {
+  local case_dir home proj label wt cache out rc
+  case_dir=$(make_case reclaim-ineligible-worktree)
+  home="$case_dir/fm-home"
+  proj="$case_dir/clones/valletto"
+  mkdir -p "$home/state" "$proj/ios"
+  # Each recorded worktree below is a path a corrupted or hand-edited meta could
+  # name: the firstmate home itself, this home's project clone, and an ancestor
+  # of either. Every one of them owns a cache whose workspace really is inside
+  # it, so the workspace rule matches and only the recorded-worktree rule can
+  # keep them.
+  for label in home clone home-ancestor clone-ancestor; do
+    case "$label" in
+      home) wt=$home ;;
+      clone) wt=$proj ;;
+      home-ancestor) wt=$case_dir ;;
+      clone-ancestor) wt=$(dirname "$proj") ;;
+    esac
+    cache=$(make_derived_cache "$case_dir" "Valletto-$label" "$wt/ios/Valletto.xcworkspace")
+    rc=0
+    out=$(run_reclaim_lib_for_worktree "$case_dir" "$wt" "$home" "$proj" 2>&1) || rc=$?
+    expect_code 0 "$rc" \
+      "reclaim-ineligible-worktree/$label: the reclaim must never fail its caller"
+    assert_present "$cache" \
+      "reclaim-ineligible-worktree/$label: a cache built from $wt was reclaimed"
+    assert_not_contains "$out" "reclaimed" \
+      "reclaim-ineligible-worktree/$label: the reclaim claimed work it must not have done"
+  done
+  pass "the reclaim refuses a recorded worktree that is the home, the project clone, or an ancestor of either"
+}
+
 test_local_only_fork_remote_allows
 test_teardown_prompts_tasks_axi_done_when_compatible
 test_teardown_manual_backend_prompts_hand_edit_even_when_tasks_axi_present
@@ -2965,3 +3094,6 @@ test_reclaim_keeps_cache_when_plutil_is_unavailable
 test_reclaim_keeps_cache_without_readable_metadata
 test_reclaim_keeps_a_symlinked_cache_entry
 test_reclaim_is_a_silent_no_op_without_a_derived_data_root
+test_herdr_preflight_refusal_keeps_the_build_cache
+test_reclaim_never_matches_a_workspace_that_resolves_outside_the_worktree
+test_reclaim_refuses_a_recorded_worktree_that_is_not_a_task_worktree

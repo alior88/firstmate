@@ -140,7 +140,11 @@
 #     contract: which directories are eligible, the fence that keeps shared
 #     caches, the captain's checkouts, this home's clones, and every live
 #     worktree out of reach, and what is reported. Silent when nothing is
-#     reclaimed; never blocks this teardown.
+#     reclaimed; never blocks this teardown. It runs later than Fix 1 and Fix 2:
+#     below every refusal that can still abort this teardown, including the
+#     Herdr preflight and the Orca recorded-path match, so a refusal reclaims
+#     nothing and a rerun reclaims normally - and still above the worktree
+#     return, so this task exclusively owns that path when it happens.
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -2386,19 +2390,15 @@ if [ -d "$WT" ] && [ "$FORCE" != "--force" ]; then
 fi
 
 # Every landed/discard-work refusal above has now passed (or --force skipped
-# them). Fix 1, Fix 2, and Fix 4 (see script header) run here, unconditionally on
+# them). Fix 1 and Fix 2 (see script header) run here, unconditionally on
 # --force, and before ANY destructive step below - a still-parked run or a
 # leaked process can own live work in this exact worktree. Not for
 # kind=secondmate: a secondmate home's own runtime lifecycle is owned by the
 # dedicated process-event and firstmate-home removal machinery further below,
 # not by task-worktree cleanup.
-# Fix 4 runs after the process reap, so no build of this worktree is still
-# running, and before the worktree return below, while this task still
-# exclusively owns that path and no newly leased lane can be building there.
 if [ "$KIND" != secondmate ]; then
   conclude_task_no_mistakes_run "$WT"
   reap_task_worktree_processes worktree "$WT" "$TASK_TMP"
-  fm_dd_reclaim_for_task "$ID" "$WT" "$STATE" "$FM_HOME" "$PROJ"
 fi
 
 # Fix 3 (see script header): sweep remote job workers abandoned by an already
@@ -2421,12 +2421,34 @@ if [ "$BACKEND" = herdr ]; then
   TEARDOWN_HERDR_PANE=$FM_BACKEND_HERDR_PANE
 fi
 
+# The recorded Orca worktree must still be the one about to be removed. This is
+# the last refusal that can abort the teardown, and it is hoisted above the
+# destructive Orca branch below so every remaining refusal is behind us before
+# anything is reclaimed or removed.
+if [ "$BACKEND" = orca ] && [ "$KIND" != secondmate ] && [ "$ORCA_PATH_MATCH_VERIFIED" != 1 ]; then
+  require_orca_worktree_path_match_if_present "$ORCA_WORKTREE_ID" "$WT" || exit 1
+  ORCA_PATH_MATCH_VERIFIED=1
+fi
+
+# Fix 4 (see script header): reclaim the Xcode build cache this worktree
+# created. bin/fm-derived-data-lib.sh owns the fence; this call site owns the
+# ordering, and all three of these must hold:
+#   - it runs only after every refusal that can still exit 1 has passed - the
+#     landed-work, scout, public-reply and safety gates above, the Herdr
+#     preflight, and the Orca recorded-path match - so a refused teardown
+#     reclaims nothing and leaves a plain rerun able to reclaim normally;
+#   - it still runs after the process reap above, so no build of this worktree
+#     is running;
+#   - it still runs before the worktree is returned to the pool below, so this
+#     task still exclusively owns that path and no newly leased lane can be
+#     building there.
+# Not for kind=secondmate, whose runtime lifecycle is owned elsewhere.
+if [ "$KIND" != secondmate ]; then
+  fm_dd_reclaim_for_task "$ID" "$WT" "$STATE" "$FM_HOME" "$PROJ"
+fi
+
 # Best-effort: drop the local task branch so the shared repo does not accumulate refs.
 if [ "$BACKEND" = orca ] && [ "$KIND" != secondmate ]; then
-  if [ "$ORCA_PATH_MATCH_VERIFIED" != 1 ]; then
-    require_orca_worktree_path_match_if_present "$ORCA_WORKTREE_ID" "$WT" || exit 1
-    ORCA_PATH_MATCH_VERIFIED=1
-  fi
   if [ -d "$WT" ]; then
     branch=$(git -C "$WT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)
     if [ "$branch" != "HEAD" ]; then
