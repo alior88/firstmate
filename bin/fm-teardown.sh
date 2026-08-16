@@ -133,6 +133,14 @@
 #     root still exists, so the account's healthy LaunchAgent worker and every
 #     live remote secondmate worker are out of scope. Best effort: a sweep
 #     failure never blocks this teardown.
+#   Fix 4 - reclaim the Xcode build cache this worktree created. A pooled
+#     worktree returns to the pool but its DerivedData is keyed by path and
+#     never removed, so it survives forever and is inherited by the next task
+#     that leases the same slot. bin/fm-derived-data-lib.sh owns the complete
+#     contract: which directories are eligible, the fence that keeps shared
+#     caches, the captain's checkouts, this home's clones, and every live
+#     worktree out of reach, and what is reported. Silent when nothing is
+#     reclaimed; never blocks this teardown.
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -168,6 +176,8 @@ SUB_HOME_PARENT_MARKER=".fm-secondmate-parent"
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 # shellcheck source=bin/fm-nm-run-lib.sh
 . "$SCRIPT_DIR/fm-nm-run-lib.sh"
+# shellcheck source=bin/fm-derived-data-lib.sh
+. "$SCRIPT_DIR/fm-derived-data-lib.sh"
 if [ "$#" -lt 1 ] || ! fm_task_id_path_safe "$1"; then
   echo "error: invalid teardown request" >&2
   exit 2
@@ -2376,15 +2386,19 @@ if [ -d "$WT" ] && [ "$FORCE" != "--force" ]; then
 fi
 
 # Every landed/discard-work refusal above has now passed (or --force skipped
-# them). Fix 1 and Fix 2 (see script header) run here, unconditionally on
+# them). Fix 1, Fix 2, and Fix 4 (see script header) run here, unconditionally on
 # --force, and before ANY destructive step below - a still-parked run or a
 # leaked process can own live work in this exact worktree. Not for
 # kind=secondmate: a secondmate home's own runtime lifecycle is owned by the
 # dedicated process-event and firstmate-home removal machinery further below,
 # not by task-worktree cleanup.
+# Fix 4 runs after the process reap, so no build of this worktree is still
+# running, and before the worktree return below, while this task still
+# exclusively owns that path and no newly leased lane can be building there.
 if [ "$KIND" != secondmate ]; then
   conclude_task_no_mistakes_run "$WT"
   reap_task_worktree_processes worktree "$WT" "$TASK_TMP"
+  fm_dd_reclaim_for_task "$ID" "$WT" "$STATE" "$FM_HOME" "$PROJ"
 fi
 
 # Fix 3 (see script header): sweep remote job workers abandoned by an already

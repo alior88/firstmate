@@ -337,6 +337,10 @@
       "audience": "operator-current"
     },
     {
+      "path": "docs/verification/build-cache-reclaim.md",
+      "audience": "maintainer-verification"
+    },
+    {
       "path": "docs/verification/dispatch-auth.md",
       "audience": "maintainer-verification"
     },

@@ -929,7 +929,7 @@ families_for_changed_path() {
       printf '%s\n' secondmate
       ;;
     bin/fm-pr-*|bin/fm-merge-local.sh|bin/fm-teardown.sh|bin/fm-review-diff.sh|\
-    bin/fm-x-*|bin/fm-check*)
+    bin/fm-x-*|bin/fm-check*|bin/fm-derived-data-lib.sh)
       printf '%s\n' pr-forge
       ;;
     bin/fm-nm-run-lib.sh)

@@ -49,6 +49,12 @@
 #   (w) index.lock mtime read failure                         -> lock kept, REFUSE
 #   (x) transient lock cleared after first failed return      -> retry ALLOW
 #   (y) persistent lock (never clears, not provably stale)    -> REFUSE loudly
+#
+# Also covers the build-cache reclaim (bin/fm-derived-data-lib.sh), which frees the
+# Xcode DerivedData a returned worktree would otherwise leave behind forever and
+# hand to the next task that leases that pool slot. Each of those cases pins one
+# piece of the fence: only what THAT lane created is removable, and every doubt
+# keeps the cache.
 set -u
 
 # shellcheck source=tests/lib.sh disable=SC1091
@@ -542,9 +548,12 @@ SH
 # Run teardown with PATH mocking. Args: case_dir [extra args...]
 run_teardown() {
   local case_dir=$1; shift
+  # FM_DERIVED_DATA_ROOT is pinned to a per-case directory so the build-cache
+  # reclaim never reads the developer's real ~/Library/Developer/Xcode/DerivedData.
   FM_ROOT_OVERRIDE="$ROOT" \
   FM_STATE_OVERRIDE="$case_dir/state" \
   FM_CONFIG_OVERRIDE="$case_dir/config" \
+  FM_DERIVED_DATA_ROOT="$case_dir/derived" \
   PATH="$case_dir/fakebin:${FM_TEARDOWN_TEST_PATH:-$PATH}" \
     "$TEARDOWN" task-x1 "$@"
 }
@@ -2591,6 +2600,303 @@ EOF
   pass "the run abort and the leaked-process reap both complete before the destructive worktree return"
 }
 
+# --- build-cache reclaim (bin/fm-derived-data-lib.sh) ------------------------
+#
+# Teardown reclaims the Xcode build cache the torn-down worktree created, so a
+# returned pool slot stops leaving tens of gigabytes behind and stops handing the
+# next task that leases it a stale, path-keyed cache. The fence is the part these
+# cases pin: only what THAT lane created is ever removed.
+
+# Write the info.plist Xcode leaves in a DerivedData directory - the only
+# accepted link from a cache back to the workspace it was built from.
+# Args: dir workspace_path
+write_workspace_plist() {
+  local dir=$1 workspace=$2
+  cat > "$dir/info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>LastAccessedDate</key>
+	<date>2026-08-16T15:43:10Z</date>
+	<key>WorkspacePath</key>
+	<string>$workspace</string>
+</dict>
+</plist>
+EOF
+}
+
+# Write a DerivedData-shaped directory under the case's fake DerivedData root.
+# Args: case_dir name workspace_path ("" writes no info.plist at all)
+make_derived_cache() {
+  local case_dir=$1 name=$2 workspace=$3 dir
+  dir="$case_dir/derived/$name"
+  mkdir -p "$dir/Build/Intermediates.noindex"
+  printf 'object bytes\n' > "$dir/Build/Intermediates.noindex/artifact.o"
+  [ -z "$workspace" ] || write_workspace_plist "$dir" "$workspace"
+  printf '%s\n' "$dir"
+}
+
+# Register a second, still-live task in this home's state whose worktree is
+# <path>, so the reclaim's live-worktree fence has something real to protect.
+# Args: case_dir task_id worktree
+register_live_task() {
+  local case_dir=$1 task_id=$2 worktree=$3
+  fm_write_meta "$case_dir/state/$task_id.meta" \
+    "window=firstmate:fm-$task_id" \
+    "endpoint_task_id=$task_id" \
+    "worktree=$worktree" \
+    "project=$case_dir/project" \
+    "kind=ship" \
+    "mode=no-mistakes"
+}
+
+# Run fm_dd_reclaim_for_task directly, for the degraded-environment cases that
+# cannot be produced through a full teardown (a missing plutil, a symlinked cache
+# entry). Args: case_dir [PATH-to-use]
+run_reclaim_lib() {
+  local case_dir=$1 use_path=${2:-$PATH}
+  FM_DERIVED_DATA_ROOT="$case_dir/derived" PATH="$use_path" \
+    bash -c '. "$1"; fm_dd_reclaim_for_task "$2" "$3" "$4" "$5" "$6"' _ \
+      "$ROOT/bin/fm-derived-data-lib.sh" task-x1 "$case_dir/wt" \
+      "$case_dir/state" "$ROOT" "$case_dir/project"
+}
+
+# A PATH holding everything the reclaim needs EXCEPT plutil, so "plutil is not
+# installed" is a real absence rather than a stubbed failure.
+make_path_without_plutil() {  # <case-dir>
+  local case_dir=$1 path_dir="$1/path-without-plutil" cmd resolved
+  mkdir -p "$path_dir"
+  for cmd in awk basename bash cat cut dirname du grep head rm sed sh; do
+    resolved=$(command -v "$cmd" 2>/dev/null) || continue
+    case "$resolved" in /*) ln -sf "$resolved" "$path_dir/$cmd" ;; esac
+  done
+  printf '%s\n' "$path_dir"
+}
+
+test_teardown_reclaims_this_lanes_build_cache() {
+  local case_dir mine rc
+  case_dir=$(make_case reclaim-own-cache)
+  write_meta "$case_dir" local-only ship
+  wt_commit "$case_dir" "fix the thing"
+  add_fork_with_pushed_branch "$case_dir"
+  mine=$(make_derived_cache "$case_dir" Valletto-aaaaaaaaaaaa \
+    "$case_dir/wt/ios/Valletto.xcworkspace")
+
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  expect_code 0 "$rc" "reclaim-own-cache: teardown should succeed"
+  assert_absent "$mine" "reclaim-own-cache: this lane's build cache was not reclaimed"
+  assert_grep "reclaimed" "$case_dir/stdout" \
+    "reclaim-own-cache: teardown did not report what it reclaimed"
+  assert_grep "Valletto-aaaaaaaaaaaa" "$case_dir/stdout" \
+    "reclaim-own-cache: the report did not name the reclaimed cache"
+  pass "teardown reclaims the build cache the torn-down worktree created"
+}
+
+test_teardown_keeps_a_live_worktrees_build_cache() {
+  local case_dir mine theirs rc
+  case_dir=$(make_case reclaim-keeps-live-lane)
+  write_meta "$case_dir" local-only ship
+  wt_commit "$case_dir" "fix the thing"
+  add_fork_with_pushed_branch "$case_dir"
+  mkdir -p "$case_dir/live-wt/ios"
+  register_live_task "$case_dir" task-x2 "$case_dir/live-wt"
+  mine=$(make_derived_cache "$case_dir" Valletto-mine000000000 \
+    "$case_dir/wt/ios/Valletto.xcworkspace")
+  theirs=$(make_derived_cache "$case_dir" Valletto-live000000000 \
+    "$case_dir/live-wt/ios/Valletto.xcworkspace")
+
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  expect_code 0 "$rc" "reclaim-keeps-live-lane: teardown should succeed"
+  assert_absent "$mine" "reclaim-keeps-live-lane: this lane's own cache was not reclaimed"
+  assert_present "$theirs" "reclaim-keeps-live-lane: a live lane's build cache was destroyed"
+  pass "teardown never reclaims a build cache belonging to another live worktree"
+}
+
+test_teardown_keeps_build_cache_when_another_task_shares_the_worktree() {
+  local case_dir mine rc
+  case_dir=$(make_case reclaim-shared-worktree-record)
+  write_meta "$case_dir" local-only ship
+  wt_commit "$case_dir" "fix the thing"
+  add_fork_with_pushed_branch "$case_dir"
+  # A second live task still records this exact worktree: the cache may be in use.
+  register_live_task "$case_dir" task-x2 "$case_dir/wt"
+  mine=$(make_derived_cache "$case_dir" Valletto-shared00000000 \
+    "$case_dir/wt/ios/Valletto.xcworkspace")
+
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  expect_code 0 "$rc" "reclaim-shared-worktree-record: teardown should succeed"
+  assert_present "$mine" \
+    "reclaim-shared-worktree-record: a cache still claimed by another live task was removed"
+  pass "teardown keeps a build cache while another live task still records that worktree"
+}
+
+test_teardown_never_matches_a_checkout_outside_the_worktree() {
+  local case_dir captain clone rc
+  case_dir=$(make_case reclaim-keeps-captain-checkout)
+  write_meta "$case_dir" local-only ship
+  wt_commit "$case_dir" "fix the thing"
+  add_fork_with_pushed_branch "$case_dir"
+  # The captain's own working copy and this home's read-only project clone are
+  # both outside every task worktree, so neither can ever be matched.
+  mkdir -p "$case_dir/captain-Projects/Valletto/ios"
+  captain=$(make_derived_cache "$case_dir" Valletto-captain00000 \
+    "$case_dir/captain-Projects/Valletto/ios/Valletto.xcworkspace")
+  clone=$(make_derived_cache "$case_dir" Valletto-clone0000000 \
+    "$case_dir/project/ios/Valletto.xcworkspace")
+
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  expect_code 0 "$rc" "reclaim-keeps-captain-checkout: teardown should succeed"
+  assert_present "$captain" \
+    "reclaim-keeps-captain-checkout: the captain's own checkout cache was destroyed"
+  assert_present "$clone" \
+    "reclaim-keeps-captain-checkout: this home's project clone cache was destroyed"
+  assert_no_grep "reclaimed" "$case_dir/stdout" \
+    "reclaim-keeps-captain-checkout: teardown claimed a reclaim it must not have made"
+  pass "teardown never matches a build cache built outside the torn-down worktree"
+}
+
+test_teardown_never_reclaims_a_shared_cache() {
+  local case_dir rc name
+  case_dir=$(make_case reclaim-keeps-shared-cache)
+  write_meta "$case_dir" local-only ship
+  wt_commit "$case_dir" "fix the thing"
+  add_fork_with_pushed_branch "$case_dir"
+  # Adversarial: each shared cache is given a WorkspacePath INSIDE this lane's
+  # worktree, so only the shared-cache rule itself can keep them.
+  for name in ModuleCache.noindex SymbolCache.noindex SDKStatCaches.noindex \
+    CompilationCache.noindex; do
+    make_derived_cache "$case_dir" "$name" "$case_dir/wt/ios/Valletto.xcworkspace" >/dev/null
+  done
+
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  expect_code 0 "$rc" "reclaim-keeps-shared-cache: teardown should succeed"
+  for name in ModuleCache.noindex SymbolCache.noindex SDKStatCaches.noindex \
+    CompilationCache.noindex; do
+    assert_present "$case_dir/derived/$name" \
+      "reclaim-keeps-shared-cache: shared cache $name was destroyed"
+  done
+  pass "teardown never reclaims a cache shared across lanes, even one claiming this worktree"
+}
+
+test_refused_teardown_reclaims_nothing() {
+  local case_dir mine rc
+  case_dir=$(make_case reclaim-nothing-on-refusal)
+  write_meta "$case_dir" local-only ship
+  # Unpushed work with no remote and no PR: teardown must refuse.
+  wt_commit "$case_dir" "unlanded work"
+  printf 'dirty\n' > "$case_dir/wt/dirty.txt"
+  mine=$(make_derived_cache "$case_dir" Valletto-refused00000 \
+    "$case_dir/wt/ios/Valletto.xcworkspace")
+
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  [ "$rc" -ne 0 ] || fail "reclaim-nothing-on-refusal: teardown should have refused"
+  assert_grep "REFUSED" "$case_dir/stderr" \
+    "reclaim-nothing-on-refusal: teardown did not refuse loudly"
+  assert_present "$mine" "reclaim-nothing-on-refusal: a refused teardown reclaimed the build cache"
+
+  # Prove the refusal is what kept it: the same cache, same fixture, is
+  # reclaimed the moment the captain's explicit discard bypasses that refusal.
+  rc=0
+  run_teardown "$case_dir" --force > "$case_dir/stdout.force" 2> "$case_dir/stderr.force" || rc=$?
+  expect_code 0 "$rc" "reclaim-nothing-on-refusal: forced teardown should succeed"
+  assert_absent "$mine" \
+    "reclaim-nothing-on-refusal: the cache was never reclaimable, so the refusal proved nothing"
+  pass "a refused teardown reclaims nothing, and the same cache is reclaimed once it does not refuse"
+}
+
+test_reclaim_keeps_cache_when_plutil_is_unavailable() {
+  local case_dir mine out rc
+  case_dir=$(make_case reclaim-no-plutil)
+  mine=$(make_derived_cache "$case_dir" Valletto-noplutil0000 \
+    "$case_dir/wt/ios/Valletto.xcworkspace")
+
+  rc=0
+  out=$(run_reclaim_lib "$case_dir" "$(make_path_without_plutil "$case_dir")" 2>&1) || rc=$?
+
+  expect_code 0 "$rc" "reclaim-no-plutil: the reclaim must never fail its caller"
+  assert_present "$mine" "reclaim-no-plutil: a cache was removed without reading its workspace"
+  assert_contains "$out" "plutil is unavailable" \
+    "reclaim-no-plutil: the reclaim was silent about the unreadable build-cache metadata"
+  pass "the reclaim keeps every build cache when plutil is unavailable"
+}
+
+test_reclaim_keeps_cache_without_readable_metadata() {
+  local case_dir no_plist bad_plist out rc
+  case_dir=$(make_case reclaim-unreadable-metadata)
+  no_plist=$(make_derived_cache "$case_dir" Valletto-noplist000000 "")
+  bad_plist=$(make_derived_cache "$case_dir" Valletto-badplist00000 "")
+  printf 'not a plist at all\n' > "$bad_plist/info.plist"
+
+  rc=0
+  out=$(run_reclaim_lib "$case_dir" 2>&1) || rc=$?
+
+  expect_code 0 "$rc" "reclaim-unreadable-metadata: the reclaim must never fail its caller"
+  assert_present "$no_plist" "reclaim-unreadable-metadata: a cache with no metadata was removed"
+  assert_present "$bad_plist" "reclaim-unreadable-metadata: a cache with unreadable metadata was removed"
+  assert_not_contains "$out" "reclaimed" \
+    "reclaim-unreadable-metadata: the reclaim claimed work it did not do"
+  pass "the reclaim keeps a build cache whose workspace metadata cannot be read"
+}
+
+test_reclaim_keeps_a_symlinked_cache_entry() {
+  local case_dir outside inside out rc
+  case_dir=$(make_case reclaim-symlinked-entry)
+  # Both link targets claim this lane's workspace, so only the symlink rule can
+  # keep them. One target sits outside the DerivedData root - following it would
+  # reach past the root entirely. The other sits inside the root, where nothing
+  # but the symlink rule stands between the reclaim and a followed link.
+  outside="$case_dir/elsewhere/Valletto-outside"
+  inside="$case_dir/derived/holder/Valletto-inside"
+  mkdir -p "$outside" "$inside" "$case_dir/derived"
+  write_workspace_plist "$outside" "$case_dir/wt/ios/Valletto.xcworkspace"
+  write_workspace_plist "$inside" "$case_dir/wt/ios/Valletto.xcworkspace"
+  ln -s "$outside" "$case_dir/derived/Valletto-link-out000"
+  ln -s "$inside" "$case_dir/derived/Valletto-link-in0000"
+
+  rc=0
+  out=$(run_reclaim_lib "$case_dir" 2>&1) || rc=$?
+
+  expect_code 0 "$rc" "reclaim-symlinked-entry: the reclaim must never fail its caller"
+  assert_present "$outside" \
+    "reclaim-symlinked-entry: a link out of the DerivedData root was followed and removed"
+  assert_present "$inside" \
+    "reclaim-symlinked-entry: a link inside the DerivedData root was followed and removed"
+  assert_present "$case_dir/derived/Valletto-link-out000" \
+    "reclaim-symlinked-entry: the outward symlink itself was removed"
+  assert_present "$case_dir/derived/Valletto-link-in0000" \
+    "reclaim-symlinked-entry: the inward symlink itself was removed"
+  assert_contains "$out" "Valletto-link-out000 for task-x1 is a symlink" \
+    "reclaim-symlinked-entry: the reclaim was silent about the outward symlink"
+  assert_contains "$out" "Valletto-link-in0000 for task-x1 is a symlink" \
+    "reclaim-symlinked-entry: the reclaim was silent about the inward symlink"
+  pass "the reclaim keeps a symlinked build-cache entry, in or out of the root, and says so"
+}
+
+test_reclaim_is_a_silent_no_op_without_a_derived_data_root() {
+  local case_dir out rc
+  case_dir=$(make_case reclaim-no-root)
+
+  rc=0
+  out=$(run_reclaim_lib "$case_dir" 2>&1) || rc=$?
+
+  expect_code 0 "$rc" "reclaim-no-root: the reclaim must never fail its caller"
+  [ -z "$out" ] || fail "reclaim-no-root: the reclaim was not silent: $out"
+  pass "the reclaim is a silent no-op on a host with no DerivedData root"
+}
+
 test_local_only_fork_remote_allows
 test_teardown_prompts_tasks_axi_done_when_compatible
 test_teardown_manual_backend_prompts_hand_edit_even_when_tasks_axi_present
@@ -2649,3 +2955,13 @@ test_process_spawned_during_grace_is_reaped_on_later_pass
 test_persistent_scan_refuses_after_bounded_retries
 test_process_exit_during_identity_lookup_does_not_refuse
 test_run_abort_precedes_process_reap_precedes_worktree_removal
+test_teardown_reclaims_this_lanes_build_cache
+test_teardown_keeps_a_live_worktrees_build_cache
+test_teardown_keeps_build_cache_when_another_task_shares_the_worktree
+test_teardown_never_matches_a_checkout_outside_the_worktree
+test_teardown_never_reclaims_a_shared_cache
+test_refused_teardown_reclaims_nothing
+test_reclaim_keeps_cache_when_plutil_is_unavailable
+test_reclaim_keeps_cache_without_readable_metadata
+test_reclaim_keeps_a_symlinked_cache_entry
+test_reclaim_is_a_silent_no_op_without_a_derived_data_root

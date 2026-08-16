@@ -597,6 +597,7 @@ FM_STALE_WORKTREE_LOCK_AGE_SECS=30       # min mtime age before fm-teardown.sh t
 FM_TREEHOUSE_RETURN_LOCK_RETRIES=3        # retries after a treehouse return fails on the transient git index.lock signature
 FM_TREEHOUSE_RETURN_LOCK_RETRY_WAIT_SECS=1 # seconds fm-teardown.sh waits before each retry after that signature
 FM_STALE_WORKTREE_LOCK_RETRY_WAIT_SECS=   # legacy alias for FM_TREEHOUSE_RETURN_LOCK_RETRY_WAIT_SECS when the new variable is unset
+FM_DERIVED_DATA_ROOT=   # Xcode build-cache root teardown reclaims from; defaults to ~/Library/Developer/Xcode/DerivedData, and a root that does not exist is a silent no-op
 FM_FLEET_SYNC_PACKED_REFS_LOCK_RETRIES=3        # fetch retries after fm-fleet-sync.sh hits the orphaned .git/packed-refs.lock signature
 FM_FLEET_SYNC_PACKED_REFS_LOCK_RETRY_WAIT_SECS=1 # seconds fm-fleet-sync.sh waits before each of those retries
 FM_FLEET_SYNC_PACKED_REFS_LOCK_AGE_SECS=30       # min mtime age before fm-fleet-sync.sh treats a leftover packed-refs.lock as provably stale
@@ -644,3 +645,7 @@ Only after those retries exhaust does it remove the lock, and only when it is pr
 A live lock, a missing `lsof`, any failed check, or any other fetch failure keeps today's behavior.
 Every wait, retry, and removal is printed to stderr, and a successful recovery also prints one `recovered:` summary line to stdout so a session-start refresh - which discards fleet-sync stderr and relays only stdout - still surfaces it.
 The shared staleness proof lives in `bin/fm-lock-lib.sh`, which both `fm-teardown.sh` and `fm-fleet-sync.sh` use.
+
+Once every teardown refusal has passed, `fm-teardown.sh` also reclaims the Xcode build cache the torn-down worktree created, so a returned pool slot stops leaving its DerivedData behind forever and stops handing it to the next task that leases that slot.
+`FM_DERIVED_DATA_ROOT` overrides the root it looks in; a root that does not exist - every host without Xcode - is a silent no-op, and a teardown that refuses reclaims nothing.
+[`bin/fm-derived-data-lib.sh`](../bin/fm-derived-data-lib.sh)'s header owns the fence that keeps shared caches, checkouts outside the torn-down worktree, and every live worktree's cache out of reach.
