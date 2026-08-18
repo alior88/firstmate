@@ -518,6 +518,50 @@ assert_absent "$FM_PROCEVENT_CLAIM_ROOT/retire-fail-src.claim" \
   || fail "retirement recovery reran the terminal source"
 pass "failed terminal retirement is fail-closed and idempotently recoverable"
 
+# --- feedback immediately re-arms its long poll --------------------------------
+# A review feedback result is non-terminal. The old runner released its claim
+# and waited for an unrelated watcher reconciliation to start the next poll,
+# leaving the open page visibly alive but owner=none in between. Drive the real
+# adapter through the real runner and verify the second blocking poll owns the
+# source before any later reconciliation cycle is needed.
+HFB="$TMP_ROOT/hfb"; new_home "$HFB"
+LAVISH_FEEDBACK_BIN=$(fm_fakebin "$TMP_ROOT/lavish-feedback-stub")
+LAVISH_FEEDBACK_COUNT="$TMP_ROOT/lavish-feedback-count"
+LAVISH_FEEDBACK_RELEASE="$TMP_ROOT/lavish-feedback-release"
+export LAVISH_FEEDBACK_COUNT LAVISH_FEEDBACK_RELEASE
+cat > "$LAVISH_FEEDBACK_BIN/lavish-axi" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" != poll ]; then exit 0; fi
+n=$(cat "$LAVISH_FEEDBACK_COUNT" 2>/dev/null || echo 0)
+n=$((n + 1))
+printf '%s\n' "$n" > "$LAVISH_FEEDBACK_COUNT"
+if [ "$n" = 1 ]; then
+  printf 'session:\n  file: /review.html\n  status: feedback\nfeedback[1]{text}:\n  keep listening\n'
+  exit 0
+fi
+while [ ! -e "$LAVISH_FEEDBACK_RELEASE" ]; do sleep 0.05; done
+printf 'session:\n  file: /review.html\n  status: ended\n'
+SH
+chmod +x "$LAVISH_FEEDBACK_BIN/lavish-axi"
+FEEDBACK_ART="$TMP_ROOT/feedback-review.html"
+printf '<h1>review</h1>\n' > "$FEEDBACK_ART"
+feedback_id=$("$ROOT/bin/fm-procevent-lavish.sh" source-id "$FEEDBACK_ART")
+PE_TRACKED+=("$HFB|$feedback_id")
+PATH="$LAVISH_FEEDBACK_BIN:$PATH" FM_HOME="$HFB" "$ROOT/bin/fm-procevent-lavish.sh" arm "$FEEDBACK_ART" >/dev/null
+PATH="$LAVISH_FEEDBACK_BIN:$PATH" pe "$HFB" reconcile >/dev/null
+wait_for "$LAVISH_FEEDBACK_COUNT" || fail "feedback review was never polled"
+for _ in $(seq 1 100); do
+  [ "$(cat "$LAVISH_FEEDBACK_COUNT" 2>/dev/null || echo 0)" -ge 2 ] && break
+  sleep 0.05
+done
+[ "$(cat "$LAVISH_FEEDBACK_COUNT")" -ge 2 ] || fail "feedback did not rearm a second poll"
+feedback_list=$(pe "$HFB" list)
+printf '%s\n' "$feedback_list" | awk -v id="$feedback_id" '$1 == id && $3 == "live" { found=1 } END { exit !found }' \
+  || fail "non-terminal feedback left the review source unheard: $feedback_list"
+: > "$LAVISH_FEEDBACK_RELEASE"
+PATH="$LAVISH_FEEDBACK_BIN:$PATH" pe "$HFB" reconcile >/dev/null
+pass "non-terminal feedback re-arms a live Lavish poll"
+
 # --- end-user-aligned regression: one Send & End, one captured result -------
 # The dogfood defect: a real armed Lavish source received one human `Send & End`
 # action, and the runner captured four results - the human's real feedback, then

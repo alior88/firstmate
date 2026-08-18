@@ -25,11 +25,16 @@ Firstmate registers a source, keeps working, and is woken when that process comp
 ## Arming a source
 
 Use the adapter, not the generic runner, for a real source.
-For a Lavish review artifact:
+For a Lavish review artifact, use the task-owned lifecycle command rather than
+arming an artifact in a disposable worktree:
 
 ```sh
-bin/fm-procevent-lavish.sh arm <artifact.html>
+bin/fm-lavish.sh open <task-id> <artifact.html>
 ```
+
+It preserves the artifact under `data/<task-id>/` and refuses success until its listener is live.
+Task teardown ends these sessions through the same command.
+A finished review visibly refuses input instead of accepting feedback with no listener.
 
 When a source carries captain answers to decisions that already have durable holds, bind it to their origin BEFORE arming it, so it can never produce an answer that has nowhere to go:
 

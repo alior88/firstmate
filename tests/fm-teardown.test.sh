@@ -579,6 +579,35 @@ test_local_only_fork_remote_allows() {
   pass "local-only worktree with HEAD on a fork remote is torn down (fix holds)"
 }
 
+test_teardown_ends_task_review_before_removing_worktree() {
+  local case_dir rc artifact
+  case_dir=$(make_case lavish-ended-before-cleanup)
+  write_meta "$case_dir" local-only ship
+  wt_commit "$case_dir" "review work"
+  add_fork_with_pushed_branch "$case_dir"
+  mkdir -p "$case_dir/data/task-x1"
+  artifact="$case_dir/data/task-x1/lavish-deadbeef-review.html"
+  printf '<h1>review</h1>\n' > "$artifact"
+  cat > "$case_dir/fakebin/lavish-axi" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = end ] && [ -f "${2:-}" ]; then
+  : > "$2.refuses-input"
+  exit 0
+fi
+exit 1
+SH
+  chmod +x "$case_dir/fakebin/lavish-axi"
+
+  rc=0
+  FM_DATA_OVERRIDE="$case_dir/data" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 0 "$rc" "lavish-ended-before-cleanup: teardown should succeed after ending the review"
+  assert_present "$artifact" \
+    "lavish-ended-before-cleanup: the task-owned review artifact did not survive cleanup"
+  assert_present "$artifact.refuses-input" \
+    "lavish-ended-before-cleanup: cleanup left a review page able to accept input"
+  pass "task cleanup ends its durable Lavish surface rather than silently orphaning it"
+}
+
 test_teardown_prompts_tasks_axi_done_when_compatible() {
   local case_dir out
   case_dir=$(make_case tasks-axi-reminder)
@@ -2592,6 +2621,7 @@ EOF
 }
 
 test_local_only_fork_remote_allows
+test_teardown_ends_task_review_before_removing_worktree
 test_teardown_prompts_tasks_axi_done_when_compatible
 test_teardown_manual_backend_prompts_hand_edit_even_when_tasks_axi_present
 test_local_only_truly_unpushed_refuses
