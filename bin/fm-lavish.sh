@@ -31,22 +31,26 @@ task_id_valid() {
 }
 
 # Copy an artifact into the only durable task-owned location before opening it.
-# The content prefix makes repeated same-named reports coexist without trusting
-# a caller-provided relative path under data/.
+# The durable name is derived from the artifact name alone, so it is STABLE
+# across edits: Lavish keys a session, its URL and its conversation on this
+# path, and its live reload watches this path. A follow-up edit must therefore
+# refresh this same file - a per-content path would publish a second review
+# surface and leave the one the captain already has open unheard. The name is
+# still never a caller-provided relative path under data/.
 durable_artifact() {  # <task-id> <artifact>
-  local id=$1 artifact=$2 digest name dir target tmp
+  local id=$1 artifact=$2 name dir target tmp
   task_id_valid "$id" || die "invalid task id: $id"
   [ -f "$artifact" ] && [ ! -L "$artifact" ] || die "no regular artifact: $artifact"
-  digest=$(shasum -a 256 "$artifact" | awk '{print substr($1, 1, 16)}')
   name=${artifact##*/}
   case "$name" in ''|*[^A-Za-z0-9._-]*) die "artifact name is unsafe: $name" ;; esac
   dir="$DATA/$id"
   mkdir -p -- "$dir" || die "cannot create durable task directory: $dir"
   [ -d "$dir" ] && [ ! -L "$dir" ] || die "durable task directory is unsafe: $dir"
-  target="$dir/lavish-$digest-$name"
+  target="$dir/lavish-$name"
   if [ -e "$target" ] || [ -L "$target" ]; then
     [ -f "$target" ] && [ ! -L "$target" ] || die "durable artifact path is unsafe: $target"
-  else
+  fi
+  if ! cmp -s -- "$artifact" "$target" 2>/dev/null; then
     tmp=$(umask 077; mktemp "$dir/.lavish.XXXXXX") || die "cannot stage durable artifact"
     if ! cp -- "$artifact" "$tmp" || ! mv -f -- "$tmp" "$target"; then
       rm -f -- "$tmp"
@@ -65,6 +69,22 @@ source_id_for() {
   printf '%s\n' "$out" | awk '/^armed:/ {print $2}' | head -1
 }
 
+# Print the URL of every session lavish-axi currently lists. The URL is read
+# from the listed `url` field rather than matched against a loopback literal:
+# the served host is configurable, and a host assumption here would make check
+# report an unheard review as no session at all.
+session_urls() {
+  local out
+  out="$(lavish-axi 2>/dev/null || true)"
+  printf '%s\n' "$out" | awk '
+    /^sessions\[[0-9]+\][{]/ { in_s = 1; next }
+    in_s && $0 !~ /^[[:space:]]/ { in_s = 0 }
+    in_s && match($0, /"[A-Za-z][A-Za-z0-9+.-]*:\/\/[^"]*\/session\/[0-9a-f]+"/) {
+      print substr($0, RSTART + 1, RLENGTH - 2)
+    }
+  ' | sort -u
+}
+
 owner_of() {
   local sid=$1 out
   out="$("$BIN/fm-procevent.sh" list 2>/dev/null || true)"
@@ -76,9 +96,13 @@ cmd_open() {
   [ "$#" -eq 2 ] || die "usage: fm-lavish.sh open <task-id> <artifact.html>"
   durable=$(durable_artifact "$id" "$artifact")
   lavish-axi "$durable" >/dev/null 2>&1 || lavish-axi "$durable" --reopen >/dev/null 2>&1 || true
-  url="$(lavish-axi 2>/dev/null | awk -v f="$durable" -F',' '$1 ~ f {print $3}' | tr -d '"' | head -1)"
   sid="$(source_id_for "$durable")"
   [ -n "$sid" ] || die "could not register a listener for $durable"
+  # Both the source id and the session token are the digest of the artifact's
+  # CANONICAL path, so the session is found by token. Matching the durable path
+  # against the listing instead compares an uncanonicalized path, as a regex,
+  # with the realpath lavish-axi prints.
+  url="$(session_urls | grep -F "/session/${sid#lavish-}" | head -1 || true)"
   "$BIN/fm-procevent.sh" reconcile >/dev/null 2>&1 || true
   while [ "$tries" -lt 5 ]; do
     owner="$(owner_of "$sid")"
@@ -95,7 +119,10 @@ cmd_open() {
   fi
   printf 'artifact: %s\n' "$durable"
   printf 'listening: %s\n' "$sid"
-  [ -n "$url" ] && printf 'url: %s\n' "$url"
+  if [ -n "$url" ]; then
+    printf 'url: %s\n' "$url"
+  fi
+  return 0
 }
 
 cmd_end_task() {
@@ -105,7 +132,10 @@ cmd_end_task() {
   dir="$DATA/$id"
   [ -e "$dir" ] || return 0
   [ -d "$dir" ] && [ ! -L "$dir" ] || die "durable task directory is unsafe: $dir"
-  for artifact in "$dir"/lavish-*.html; do
+  # Every durable review open writes carries the lavish- prefix, whatever its
+  # extension or case; an extension-shaped glob would leave a live page armed
+  # and accepting input after its worktree and listener are gone.
+  for artifact in "$dir"/lavish-*; do
     [ -e "$artifact" ] || continue
     [ -f "$artifact" ] && [ ! -L "$artifact" ] || die "durable artifact path is unsafe: $artifact"
     lavish-axi end "$artifact" >/dev/null || die "could not end review session for task $id: $artifact"
@@ -129,7 +159,7 @@ cmd_check() {
       printf 'UNHEARD  %s  (owner=%s)\n' "$url" "${owner:-none}"
       any_unheard=1
     fi
-  done < <(lavish-axi 2>/dev/null | grep -oE 'http://127\.0\.0\.1:[0-9]+/session/[a-f0-9]+' | sort -u)
+  done < <(session_urls)
   return "$any_unheard"
 }
 

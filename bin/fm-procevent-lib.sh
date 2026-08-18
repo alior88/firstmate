@@ -107,12 +107,27 @@ fm_procevent_registration_publish_locked() {  # <state> <adapter> <source-id> <a
   [ -d "$reg" ] && [ ! -L "$reg" ] || return 1
   dest="$reg/$id.source"
   tmp=$(umask 077; mktemp "$reg/.source.XXXXXX") || return 1
-  if {
+  if ! {
     printf 'adapter=%s\n' "$adapter"
     printf 'argc=%s\n' "$#"
     printf 'argv:\n'
     printf '%s\n' "$@"
-  } > "$tmp" && chmod 0600 "$tmp" && mv -f -- "$tmp" "$dest"; then
+  } > "$tmp" || ! chmod 0600 "$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  # Registering a source that is already registered with exactly this adapter
+  # and argv is a no-op, and must LEAVE THE FILE ALONE. Ownership is proved
+  # against the registration's device:inode, so replacing an unchanged
+  # registration would silently invalidate the running runner's claim: its
+  # re-arm and its terminal retirement would both refuse, leaving a live source
+  # ownerless until some later reconcile. Only a genuinely different
+  # registration replaces the file, and that replacement is still atomic.
+  if [ -f "$dest" ] && [ ! -L "$dest" ] && cmp -s -- "$tmp" "$dest"; then
+    rm -f -- "$tmp"
+    return 0
+  fi
+  if mv -f -- "$tmp" "$dest"; then
     return 0
   fi
   rm -f -- "$tmp"

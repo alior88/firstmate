@@ -562,6 +562,58 @@ printf '%s\n' "$feedback_list" | awk -v id="$feedback_id" '$1 == id && $3 == "li
 PATH="$LAVISH_FEEDBACK_BIN:$PATH" pe "$HFB" reconcile >/dev/null
 pass "non-terminal feedback re-arms a live Lavish poll"
 
+# --- re-registering a live source keeps its runner able to re-arm --------------
+# Re-arming an artifact that is already armed (re-running the open command to
+# re-confirm a listener, say) republishes an IDENTICAL registration. Ownership is
+# proved against the registration's device:inode, so a rewrite that changed that
+# inode used to make the running runner refuse its own re-arm and leave the live
+# review ownerless. Drive a real feedback round across such a re-registration.
+HRR="$TMP_ROOT/hrr"; new_home "$HRR"
+RR_BIN=$(fm_fakebin "$TMP_ROOT/lavish-rearm-stub")
+RR_COUNT="$TMP_ROOT/lavish-rearm-count"
+RR_FEEDBACK="$TMP_ROOT/lavish-rearm-feedback"
+RR_RELEASE="$TMP_ROOT/lavish-rearm-release"
+export RR_COUNT RR_FEEDBACK RR_RELEASE
+cat > "$RR_BIN/lavish-axi" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" != poll ]; then exit 0; fi
+n=$(cat "$RR_COUNT" 2>/dev/null || echo 0)
+n=$((n + 1))
+printf '%s\n' "$n" > "$RR_COUNT"
+if [ "$n" = 1 ]; then
+  while [ ! -e "$RR_FEEDBACK" ]; do sleep 0.05; done
+  printf 'session:\n  file: /review.html\n  status: feedback\nfeedback[1]{text}:\n  keep listening\n'
+  exit 0
+fi
+while [ ! -e "$RR_RELEASE" ]; do sleep 0.05; done
+printf 'session:\n  file: /review.html\n  status: ended\n'
+SH
+chmod +x "$RR_BIN/lavish-axi"
+RR_ART="$TMP_ROOT/rearm-review.html"
+printf '<h1>review</h1>\n' > "$RR_ART"
+rr_id=$("$ROOT/bin/fm-procevent-lavish.sh" source-id "$RR_ART")
+PE_TRACKED+=("$HRR|$rr_id")
+PATH="$RR_BIN:$PATH" FM_HOME="$HRR" "$ROOT/bin/fm-procevent-lavish.sh" arm "$RR_ART" >/dev/null
+PATH="$RR_BIN:$PATH" pe "$HRR" reconcile >/dev/null
+wait_for "$RR_COUNT" || fail "re-registration review was never polled"
+# The listener is live and blocked on its first poll: re-arm the same artifact.
+PATH="$RR_BIN:$PATH" FM_HOME="$HRR" "$ROOT/bin/fm-procevent-lavish.sh" arm "$RR_ART" >/dev/null
+rr_list=$(pe "$HRR" list)
+printf '%s\n' "$rr_list" | awk -v id="$rr_id" '$1 == id && $3 == "live" { found=1 } END { exit !found }' \
+  || fail "re-arming an already-armed source disturbed its live listener: $rr_list"
+: > "$RR_FEEDBACK"
+for _ in $(seq 1 100); do
+  [ "$(cat "$RR_COUNT" 2>/dev/null || echo 0)" -ge 2 ] && break
+  sleep 0.05
+done
+[ "$(cat "$RR_COUNT")" -ge 2 ] || fail "feedback after a re-registration did not rearm a second poll"
+rr_list=$(pe "$HRR" list)
+printf '%s\n' "$rr_list" | awk -v id="$rr_id" '$1 == id && $3 == "live" { found=1 } END { exit !found }' \
+  || fail "feedback after a re-registration left the review source unheard: $rr_list"
+: > "$RR_RELEASE"
+PATH="$RR_BIN:$PATH" pe "$HRR" reconcile >/dev/null
+pass "an identical re-registration keeps a live source able to re-arm"
+
 # --- end-user-aligned regression: one Send & End, one captured result -------
 # The dogfood defect: a real armed Lavish source received one human `Send & End`
 # action, and the runner captured four results - the human's real feedback, then

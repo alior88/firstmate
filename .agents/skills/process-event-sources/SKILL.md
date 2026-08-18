@@ -36,6 +36,11 @@ It preserves the artifact under `data/<task-id>/` and refuses success until its 
 Task teardown ends these sessions through the same command.
 A finished review visibly refuses input instead of accepting feedback with no listener.
 
+To act on captain feedback, edit the artifact and run the same `open` command again.
+The durable path is derived from the artifact name alone, so a re-open refreshes the file Lavish is already serving and the captain keeps the same page, URL, listener and conversation.
+Never open a second, differently named copy of a review the captain already has open.
+The artifact name is the review's identity within its task, so two genuinely different reviews of one task need two different names.
+
 When a source carries captain answers to decisions that already have durable holds, bind it to their origin BEFORE arming it, so it can never produce an answer that has nowhere to go:
 
 ```sh
