@@ -135,6 +135,16 @@ adapter_result_is_terminal() {  # <adapter> <result-file>
   "$script" terminal "$2" >/dev/null 2>&1
 }
 
+# A source may ask to continue polling immediately after one particular
+# non-terminal result. This remains adapter-owned: generic sources keep their
+# existing one-result runner lifecycle unless their adapter explicitly opts in.
+adapter_result_needs_immediate_rearm() {  # <adapter> <result-file>
+  local script
+  script=$(adapter_script "$1")
+  [ -f "$script" ] && [ ! -L "$script" ] || return 1
+  "$script" rearm "$2" >/dev/null 2>&1
+}
+
 # Ask the adapter whether its autohandled results announce themselves through a
 # durable downstream channel of their own (see the announcement-ownership note
 # in the header). Exit 0 is the only declaration; everything else - including a
@@ -464,6 +474,33 @@ cmd_start() {
     printf 'not-autohandled: %s (left for the handler; still unacknowledged)\n' "$id" >&2
   fi
   printf 'captured: %s\n' "$durable"
+  if ! adapter_result_is_terminal "$adapter" "$durable" \
+     && adapter_result_needs_immediate_rearm "$adapter" "$durable"; then
+    rearm_owned_source "$id" || printf 'cannot rearm non-terminal source: %s\n' "$id" >&2
+  fi
+}
+
+# A poll result ends this runner process, not necessarily its source.
+# Re-arm a non-terminal source while holding its source lock, so a feedback
+# round cannot leave a registered review with owner=none until a later watcher
+# cycle happens to reconcile it.
+rearm_owned_source() {  # <source-id>
+  local id=$1 current_identity
+  fm_procevent_source_lock_acquire "$id" || return 1
+  if fm_procevent_claim_load_locked "$id" 2>/dev/null \
+    && [ "$FM_PROCEVENT_CLAIM_HOME" = "$CLAIM_HOME" ] \
+    && [ "$FM_PROCEVENT_CLAIM_PID" = "$CLAIM_PID" ] \
+    && [ "$FM_PROCEVENT_CLAIM_TOKEN" = "$CLAIM_TOKEN" ] \
+    && [ "$FM_PROCEVENT_CLAIM_REG_IDENTITY" = "$CLAIM_REG_IDENTITY" ] \
+    && current_identity=$(fm_pr_file_identity "$(source_file "$id")" 2>/dev/null) \
+    && [ "$current_identity" = "$CLAIM_REG_IDENTITY" ] \
+    && fm_procevent_claim_release_locked "$id" "$CLAIM_HOME" "$CLAIM_PID" "$CLAIM_TOKEN"; then
+    detach_runner "$id"
+    fm_procevent_source_lock_release "$id"
+    return 0
+  fi
+  fm_procevent_source_lock_release "$id"
+  return 1
 }
 
 # Retire a source this runner owns because its adapter classified the captured

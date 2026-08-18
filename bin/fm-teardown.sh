@@ -133,6 +133,10 @@
 #     root still exists, so the account's healthy LaunchAgent worker and every
 #     live remote secondmate worker are out of scope. Best effort: a sweep
 #     failure never blocks this teardown.
+#   Fix 4 - end every durable Lavish review for this task before its worker and
+#     worktree go away. An end failure refuses teardown, because leaving a
+#     browser page that accepts input but has no listener is worse than keeping
+#     the completed worktree available for a retry.
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -1285,6 +1289,17 @@ conclude_task_no_mistakes_run() {  # <worktree>
   return 1
 }
 
+# The review artifact is durable under data/<task-id>/, but its listener and
+# browser session are live external state. End it before removing the task's
+# worker so the browser visibly refuses further input rather than looking live
+# over a listener that teardown just orphaned.
+end_task_lavish_reviews() {
+  if ! FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" "$SCRIPT_DIR/fm-lavish.sh" end-task "$ID"; then
+    echo "REFUSED: could not end every Lavish review for task $ID; preserving the worktree and task records for retry." >&2
+    return 1
+  fi
+}
+
 # Fix 2 (see script header): pids of every process whose CURRENT WORKING
 # DIRECTORY is exactly $1 or under it, from one bounded system-wide `lsof -a
 # -d cwd` scan (never the recursive +D file-tree walk, which lsof itself
@@ -2384,6 +2399,7 @@ fi
 # not by task-worktree cleanup.
 if [ "$KIND" != secondmate ]; then
   conclude_task_no_mistakes_run "$WT"
+  end_task_lavish_reviews || exit 1
   reap_task_worktree_processes worktree "$WT" "$TASK_TMP"
 fi
 

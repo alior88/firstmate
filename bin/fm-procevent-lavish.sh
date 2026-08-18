@@ -5,6 +5,7 @@
 #   fm-procevent-lavish.sh arm <artifact.html>
 #   fm-procevent-lavish.sh classify <result-file>
 #   fm-procevent-lavish.sh terminal <result-file>
+#   fm-procevent-lavish.sh rearm <result-file>
 #   fm-procevent-lavish.sh answers <result-file>
 #   fm-procevent-lavish.sh source-id <artifact.html>
 #   fm-procevent-lavish.sh retire <artifact.html>
@@ -15,6 +16,9 @@
 #            produce another result, so the runner may retire it; any other exit
 #            keeps it armed. This is the generic adapter contract bin/fm-procevent.sh
 #            calls, and the only place Lavish's notion of "ended" is decided.
+# rearm      Exit 0 only for a feedback result that needs its next blocking poll
+#            started immediately, before an unrelated watcher cycle can leave
+#            the open review visibly alive but unheard.
 #
 # This adapter is deliberately thin. It owns only what is specific to Lavish:
 # canonical source identity, the argv for the currently published poll command,
@@ -59,7 +63,10 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 . "$SCRIPT_DIR/fm-procevent-lib.sh"
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,47p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+# The whole leading comment block is the help text, read as a block rather than
+# a fixed line range: a hardcoded range silently truncates the published
+# interface - including the loss limitation - the next time this header grows.
+usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; exit 2; }
 
 # Canonical identity is physical, not the path string: Lavish itself keys a
 # session on the realpath of the artifact, so two names for one file are one
@@ -158,6 +165,16 @@ cmd_terminal() {
   return 1
 }
 
+# Feedback is non-terminal and needs the next long poll immediately.
+# Waiting and unknown output deliberately do not opt in, so this never creates
+# an unbounded retry around a genuinely unhealthy review surface.
+cmd_rearm() {
+  local file=${1-}
+  [ -n "$file" ] || usage
+  [ -f "$file" ] || die "result file does not exist: $file"
+  [ "$(cmd_classify "$file")" = feedback ]
+}
+
 # Print `key<TAB>answer<TAB>label` for every structured choice the captain
 # submitted in a captured result. The published response frames queued feedback as
 # a `prompts[N]{field,...}:` header followed by exactly N indented CSV rows whose
@@ -235,6 +252,7 @@ case "${1-}" in
   source-id) shift; cmd_source_id "$@" ;;
   classify)  shift; cmd_classify "$@" ;;
   terminal)  shift; cmd_terminal "$@" ;;
+  rearm)     shift; cmd_rearm "$@" ;;
   answers)   shift; cmd_answers "$@" ;;
   ''|-h|--help|help) usage ;;
   *) die "unknown command: $1" ;;
