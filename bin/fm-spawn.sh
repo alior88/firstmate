@@ -2298,6 +2298,13 @@ exclude_path() {
   mkdir -p "$(dirname "$EXCL")"
   grep -qxF "$rel" "$EXCL" 2>/dev/null || echo "$rel" >> "$EXCL"
 }
+# The build lane is worktree-resident generated output, so it needs the same
+# treatment as the hooks above: without it the first real build makes the
+# worktree read as dirty, and teardown refuses before it ever reaches the
+# reclaim that removes the lane. The pattern matches exactly what
+# fm_dd_reclaim_for_task owns and removes (direct ios-* directories of
+# .build/), so nothing else in the project is hidden from git.
+exclude_path '.build/ios-*/'
 if [ "$RELAUNCH" -eq 1 ]; then
   # Retire the previous incarnation's per-task harness wiring before arming the
   # new one. Without this, a harness switch would leave the old adapter's hook

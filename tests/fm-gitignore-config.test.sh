@@ -43,5 +43,19 @@ test_unrelated_path_stays_visible() {
   pass "an unrelated path outside config/ remains visible to git"
 }
 
+test_swiftpm_cache_dir_ignored_as_category() {
+  # fm-spawn creates $FM_HOME/cache/xcode-source-packages, and FM_HOME defaults
+  # to this checkout. Multi-gigabyte SwiftPM checkouts showing as untracked
+  # would block every guarded path that refuses to touch a dirty home.
+  local nested sample
+  nested="cache/$(random_leaf nested-dir)/$(random_leaf deep-file)"
+  for sample in cache/xcode-source-packages "$nested"; do
+    git -C "$ROOT" check-ignore -q "$sample" \
+      || fail "git does not ignore $sample (cache/ must be ignored as a directory)"
+  done
+  pass "cache/ is ignored as a directory, covering the SwiftPM package cache"
+}
+
 test_config_dir_ignored_as_category
+test_swiftpm_cache_dir_ignored_as_category
 test_unrelated_path_stays_visible

@@ -854,6 +854,35 @@ test_spawn_exports_isolated_derived_data_and_shared_source_packages() {
   pass "spawn exports isolated DerivedData and shared SwiftPM source packages"
 }
 
+test_spawned_build_lane_leaves_the_worktree_clean() {
+  local rec id out status porcelain
+  id=profile-ios-lane-clean-z21
+  rec=$(make_spawn_case profile-ios-lane-clean claude "$id")
+  read_case_record "$rec"
+
+  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  status=$?
+  expect_code 0 "$status" "build-lane spawn should succeed"
+
+  # Stand in for a real xcodebuild writing derived data into the lane. Before
+  # the lane was excluded, this alone made `git status --porcelain` report
+  # `?? .build/`, which is what teardown's dirty check refuses on - so teardown
+  # never reached the reclaim that removes the lane.
+  mkdir -p "$WT_DIR/.build/ios-lane-0/Build/Products/Debug-iphonesimulator"
+  printf 'derived\n' > "$WT_DIR/.build/ios-lane-0/Build/Products/Debug-iphonesimulator/App.app"
+  porcelain=$(git -C "$WT_DIR" status --porcelain)
+  [ -z "$porcelain" ] \
+    || fail "populated build lane left the worktree dirty: $porcelain"
+
+  # Contrast: only the lane is hidden. Other untracked build output in the same
+  # worktree must still reach teardown's dirty check.
+  printf 'stray\n' > "$WT_DIR/.build/stray-output"
+  porcelain=$(git -C "$WT_DIR" status --porcelain)
+  printf '%s\n' "$porcelain" | grep -q '\.build/' \
+    || fail "untracked output outside the lane was hidden from git: $porcelain"
+  pass "a populated build lane keeps the worktree clean without hiding other output"
+}
+
 test_no_profile_keeps_claude_profile_defaults
 test_non_cursor_launch_clears_inherited_cursor_markers
 test_relative_home_overrides_launch_with_absolute_cross_process_paths
@@ -886,5 +915,6 @@ test_claude_omits_config_dir_prefix_when_unset
 test_non_claude_harness_ignores_config_dir
 test_active_dispatch_profile_does_not_block_secondmate_launch
 test_spawn_exports_isolated_derived_data_and_shared_source_packages
+test_spawned_build_lane_leaves_the_worktree_clean
 
 echo "# all fm-spawn-dispatch-profile tests passed"
