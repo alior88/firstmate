@@ -40,6 +40,10 @@
 #
 #   ~/.gradle, ~/.konan, and every other shared cache are out of scope by
 #   construction: this only ever looks at direct children of the DerivedData root.
+#   Explicit Xcode output is limited to direct `ios-*` children of `.build/` in
+#   the recorded worktree.  This is the lane convention exported by fm-spawn;
+#   an entry is kept if it is a symlink, cannot be canonicalised, escapes the
+#   worktree, or contains a tracked file.
 #
 # WHEN
 #   bin/fm-teardown.sh calls this only after EVERY refusal that can still abort
@@ -215,12 +219,12 @@ fm_dd_size_kb() {
 # be measured or removed, and every failure path keeps the cache.
 fm_dd_reclaim_for_task() {  # <task-id> <worktree> <state-dir> <home> <project>
   local id=$1 wt=$2 state=$3 home=$4 proj=$5
-  local root wt_real entry name plist ws size_kb
+  local root wt_real entry name plist ws size_kb explicit_root explicit_real entry_real rel
   local total_kb=0 measured=1 saw_plist=0 plutil_missing=0
   local reclaimed=()
 
-  root=$(fm_dd_root) || return 0
-  [ -d "$root" ] || return 0
+  root=$(fm_dd_root) || root=/dev/null
+  [ -d "$root" ] || root=/dev/null
   [ -n "$wt" ] || return 0
   wt_real=$(fm_dd_canonical_dir "$wt" 2>/dev/null || true)
   fm_dd_worktree_is_eligible "$wt" "$wt_real" "$home" "$proj" || return 0
@@ -263,17 +267,62 @@ fm_dd_reclaim_for_task() {  # <task-id> <worktree> <state-dir> <home> <project>
     fi
   done
 
+  # xcodebuild -derivedDataPath does not create an entry in Xcode's global
+  # DerivedData root.  The worktree-local lane is therefore reclaimed directly.
+  # Canonicalise every boundary before removal and never use rm on a symlink.
+  explicit_root="$wt/.build"
+  if [ -e "$explicit_root" ] || [ -L "$explicit_root" ]; then
+    explicit_real=$(fm_dd_canonical_dir "$explicit_root" 2>/dev/null || true)
+    if [ -z "$wt_real" ] || [ -z "$explicit_real" ] \
+       || ! fm_dd_path_under "$wt_real" "$explicit_real"; then
+      echo "warning: task build output for $id cannot be canonicalised safely; keeping it" >&2
+    elif [ -L "$explicit_root" ]; then
+      echo "warning: task build output root for $id is a symlink; keeping it" >&2
+    else
+      for entry in "$explicit_root"/ios-*; do
+        [ -d "$entry" ] || continue
+        name=$(basename -- "$entry")
+        if [ -L "$entry" ]; then
+          echo "warning: task build output $name for $id is a symlink; keeping it" >&2
+          continue
+        fi
+        entry_real=$(fm_dd_canonical_dir "$entry" 2>/dev/null || true)
+        if [ -z "$entry_real" ] || ! fm_dd_path_under "$explicit_real" "$entry_real"; then
+          echo "warning: task build output $name for $id cannot be canonicalised safely; keeping it" >&2
+          continue
+        fi
+        rel=${entry_real#"$wt_real"/}
+        if [ "$rel" = "$entry_real" ] || git -C "$wt_real" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1; then
+          echo "warning: task build output $name for $id contains tracked files; keeping it" >&2
+          continue
+        fi
+        if size_kb=$(fm_dd_size_kb "$entry"); then
+          total_kb=$((total_kb + size_kb))
+        else
+          measured=0
+        fi
+        if rm -rf -- "$entry"; then
+          reclaimed+=("$rel")
+        else
+          echo "warning: could not remove task build output $entry for $id" >&2
+        fi
+      done
+    fi
+  fi
+
   if [ "$plutil_missing" = 1 ] && [ "$saw_plist" = 1 ]; then
     echo "warning: plutil is unavailable; keeping every Xcode build cache for $id" >&2
   fi
   if [ "${#reclaimed[@]}" -gt 0 ]; then
     if [ "$measured" = 1 ]; then
-      printf 'teardown %s: reclaimed %s of Xcode build cache (%s)\n' \
-        "$id" "$(fm_dd_human_kb "$total_kb")" "${reclaimed[*]}"
+      printf 'teardown %s: reclaimed %s bytes (%s) of Xcode build output (%s)\n' \
+        "$id" "$((total_kb * 1024))" "$(fm_dd_human_kb "$total_kb")" "${reclaimed[*]}"
     else
       printf 'teardown %s: reclaimed Xcode build cache, size partly unmeasured (%s)\n' \
         "$id" "${reclaimed[*]}"
     fi
+  else
+    printf 'teardown %s: reclaimed 0 bytes of Xcode build output\n' "$id"
   fi
   return 0
 }

@@ -3026,6 +3026,59 @@ test_reclaim_refuses_a_recorded_worktree_that_is_not_a_task_worktree() {
   pass "the reclaim refuses a recorded worktree that is the home, the project clone, or an ancestor of either"
 }
 
+test_teardown_reclaims_explicit_worktree_build_output() {
+  local case_dir lane before after rc
+  case_dir=$(make_case reclaim-explicit-derived-data)
+  write_meta "$case_dir" local-only ship
+  wt_commit "$case_dir" "fix the thing"
+  add_fork_with_pushed_branch "$case_dir"
+  lane="$case_dir/wt/.build/ios-lane-0"
+  mkdir -p "$lane/Build/Intermediates.noindex"
+  dd if=/dev/zero of="$lane/Build/Intermediates.noindex/artifact.o" bs=1024 count=8 >/dev/null 2>&1
+  before=$(du -sk "$lane" | awk 'NR == 1 { print $1 }')
+
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  after=0
+  [ -d "$lane" ] && after=$(du -sk "$lane" | awk 'NR == 1 { print $1 }')
+
+  expect_code 0 "$rc" "reclaim-explicit-derived-data: teardown should succeed"
+  [ "$before" -gt 0 ] || fail "reclaim-explicit-derived-data: fixture did not contain build bytes"
+  [ "$after" -eq 0 ] || fail "reclaim-explicit-derived-data: explicit -derivedDataPath output survived teardown"
+  assert_grep 'reclaimed [1-9][0-9]* bytes' "$case_dir/stdout" \
+    "reclaim-explicit-derived-data: teardown did not report bytes reclaimed"
+  pass "teardown reclaims explicit worktree-local -derivedDataPath output"
+}
+
+test_explicit_build_output_containment_refusals() {
+  local case_dir outside lane linked out rc
+  case_dir=$(make_case reclaim-explicit-containment)
+  outside="$case_dir/outside-ios"
+  lane="$case_dir/wt/.build/ios-lane-0"
+  linked="$case_dir/wt/.build/ios-linked"
+  mkdir -p "$outside" "$lane" "$case_dir/wt/.build"
+  printf 'outside\n' > "$outside/artifact"
+  printf 'tracked\n' > "$lane/keep.txt"
+  git -C "$case_dir/wt" add .build/ios-lane-0/keep.txt
+  ln -s "$outside" "$linked"
+  register_live_task "$case_dir" task-x2 "$case_dir/wt"
+
+  rc=0
+  out=$(run_reclaim_lib "$case_dir" 2>&1) || rc=$?
+  expect_code 0 "$rc" "reclaim-explicit-containment: reclaim must not fail its caller"
+  assert_present "$outside" "reclaim-explicit-containment: a symlink outside the worktree was followed"
+  assert_present "$linked" "reclaim-explicit-containment: the outward symlink was removed"
+  assert_present "$lane" "reclaim-explicit-containment: another live task's output was reclaimed"
+  assert_contains "$out" 'reclaimed 0 bytes' \
+    "reclaim-explicit-containment: zero reclaimed bytes were not reported loudly"
+  rm -f "$case_dir/state/task-x2.meta"
+  out=$(run_reclaim_lib "$case_dir" 2>&1) || fail "reclaim-explicit-containment: retry failed"
+  assert_present "$lane" "reclaim-explicit-containment: tracked files did not stop removal"
+  assert_contains "$out" 'contains tracked files' \
+    "reclaim-explicit-containment: tracked-file refusal was not surfaced"
+  pass "explicit build output refuses live ownership, symlink escape, and tracked files"
+}
+
 test_local_only_fork_remote_allows
 test_teardown_prompts_tasks_axi_done_when_compatible
 test_teardown_manual_backend_prompts_hand_edit_even_when_tasks_axi_present
@@ -3097,3 +3150,5 @@ test_reclaim_is_a_silent_no_op_without_a_derived_data_root
 test_herdr_preflight_refusal_keeps_the_build_cache
 test_reclaim_never_matches_a_workspace_that_resolves_outside_the_worktree
 test_reclaim_refuses_a_recorded_worktree_that_is_not_a_task_worktree
+test_teardown_reclaims_explicit_worktree_build_output
+test_explicit_build_output_containment_refusals

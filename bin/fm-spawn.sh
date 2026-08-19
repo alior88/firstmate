@@ -2272,6 +2272,18 @@ fi
 TASK_TMP="/tmp/fm-$ID"
 mkdir -p "$TASK_TMP/gotmp"
 
+# A worktree has one reusable iOS build lane.  Agents pass this to xcodebuild
+# as `-derivedDataPath "$FM_XCODE_DERIVED_DATA_PATH"`; unlike task-named
+# paths, the lane is recycled when the pool slot is reused and teardown can
+# reclaim it without touching Xcode's shared cache.
+XCODE_DERIVED_DATA_PATH="$WT/.build/ios-lane-0"
+mkdir -p "$XCODE_DERIVED_DATA_PATH"
+# SwiftPM's SourcePackages repositories, artifacts, and checkouts are immutable
+# downloads keyed by their content.  Keep one home-scoped copy for every lane;
+# compiled products remain exclusively in the per-worktree DerivedData lane.
+XCODE_CLONED_SOURCE_PACKAGES_DIR="$FM_HOME/cache/xcode-source-packages"
+mkdir -p "$XCODE_CLONED_SOURCE_PACKAGES_DIR"
+
 # Per-harness turn-end hook where enabled: a file that touches
 # state/<id>.turn-ended when the agent finishes a turn. Worktree-resident hooks
 # and token pointers stay out of git's view so they never block teardown's dirty
@@ -2788,6 +2800,8 @@ spawn_record_traceparent() {
 # process (go build, go test, ...) inherit it. Sent before the launch command so
 # the env is set when the agent starts; the brief sleep lets the export land.
 spawn_send_text_line "$T" "export GOTMPDIR=$TASK_TMP/gotmp"
+spawn_send_text_line "$T" "export FM_XCODE_DERIVED_DATA_PATH=$XCODE_DERIVED_DATA_PATH"
+spawn_send_text_line "$T" "export FM_XCODE_CLONED_SOURCE_PACKAGES_DIR=$XCODE_CLONED_SOURCE_PACKAGES_DIR"
 # Send through the exact channel that already ships GOTMPDIR, so every backend
 # and harness - ship, scout, and secondmate - gets it before launch. Skipped
 # entirely when trace context is off.
