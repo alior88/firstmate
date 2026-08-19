@@ -3033,8 +3033,16 @@ test_teardown_reclaims_explicit_worktree_build_output() {
   wt_commit "$case_dir" "fix the thing"
   add_fork_with_pushed_branch "$case_dir"
   lane="$case_dir/wt/.build/ios-lane-0"
-  mkdir -p "$lane/Build/Intermediates.noindex"
-  dd if=/dev/zero of="$lane/Build/Intermediates.noindex/artifact.o" bs=1024 count=8 >/dev/null 2>&1
+  mkdir -p "$lane/Build/Intermediates.noindex" \
+    "$lane/SourcePackages/repositories" \
+    "$lane/SourcePackages/artifacts" \
+    "$lane/SourcePackages/checkouts/Stripe"
+  # This is the actual Xcode -derivedDataPath shape from the incident: package
+  # repositories, artifacts, and checkouts dominate the modest compiled output.
+  dd if=/dev/zero of="$lane/SourcePackages/repositories/firebase.git.pack" bs=1024 count=5120 >/dev/null 2>&1
+  dd if=/dev/zero of="$lane/SourcePackages/artifacts/stripe.xcframework.zip" bs=1024 count=3072 >/dev/null 2>&1
+  dd if=/dev/zero of="$lane/SourcePackages/checkouts/Stripe/Package.swift" bs=1024 count=1024 >/dev/null 2>&1
+  dd if=/dev/zero of="$lane/Build/Intermediates.noindex/artifact.o" bs=1024 count=512 >/dev/null 2>&1
   before=$(du -sk "$lane" | awk 'NR == 1 { print $1 }')
 
   rc=0

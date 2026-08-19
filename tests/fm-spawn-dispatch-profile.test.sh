@@ -44,6 +44,14 @@ case "${1:-}" in
   list-windows) exit 0 ;;
   has-session|new-session|new-window|kill-window) exit 0 ;;
   send-keys)
+    if [ -n "${FM_FAKE_ENV_LOG:-}" ]; then
+      for a in "$@"; do
+        case "$a" in
+          'export FM_XCODE_DERIVED_DATA_PATH='*|'export FM_XCODE_CLONED_SOURCE_PACKAGES_DIR='*)
+            printf '%s\n' "$a" >> "$FM_FAKE_ENV_LOG" ;;
+        esac
+      done
+    fi
     if [ -n "${FM_FAKE_LAUNCH_LOG:-}" ]; then
       prev=
       for a in "$@"; do
@@ -826,6 +834,26 @@ test_active_dispatch_profile_does_not_block_secondmate_launch() {
   pass "active crew-dispatch profile does not block secondmate launches"
 }
 
+test_spawn_exports_isolated_derived_data_and_shared_source_packages() {
+  local rec id out status envlog
+  id=profile-ios-build-paths-z20
+  rec=$(make_spawn_case profile-ios-build-paths claude "$id")
+  read_case_record "$rec"
+  envlog="$CASE_DIR/ios-build-env.log"
+
+  out=$(FM_FAKE_ENV_LOG="$envlog" \
+    run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  status=$?
+  expect_code 0 "$status" "iOS build-path spawn should succeed"
+  assert_grep "export FM_XCODE_DERIVED_DATA_PATH=$WT_DIR/.build/ios-lane-0" "$envlog" \
+    "spawn did not export its worktree-local DerivedData lane"
+  assert_grep "export FM_XCODE_CLONED_SOURCE_PACKAGES_DIR=$HOME_DIR/cache/xcode-source-packages" "$envlog" \
+    "spawn did not export the home-shared SwiftPM package directory"
+  assert_present "$WT_DIR/.build/ios-lane-0" "spawn did not create the isolated DerivedData lane"
+  assert_present "$HOME_DIR/cache/xcode-source-packages" "spawn did not create the shared package directory"
+  pass "spawn exports isolated DerivedData and shared SwiftPM source packages"
+}
+
 test_no_profile_keeps_claude_profile_defaults
 test_non_cursor_launch_clears_inherited_cursor_markers
 test_relative_home_overrides_launch_with_absolute_cross_process_paths
@@ -857,5 +885,6 @@ test_claude_forwards_firstmate_config_dir_when_set
 test_claude_omits_config_dir_prefix_when_unset
 test_non_claude_harness_ignores_config_dir
 test_active_dispatch_profile_does_not_block_secondmate_launch
+test_spawn_exports_isolated_derived_data_and_shared_source_packages
 
 echo "# all fm-spawn-dispatch-profile tests passed"
